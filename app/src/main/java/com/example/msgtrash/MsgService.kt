@@ -1,0 +1,366 @@
+package com.example.msgtrash
+
+import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.ContactsContract
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Toast
+import kotlin.concurrent.thread
+
+private enum class Res { NONE, DONE, FAIL }
+
+/**
+ * 삼성 메시지 앱 화면을 자동으로 조작해서, 등록한 번호의 대화를 휴지통으로 보낸다.
+ * (화면 구성이 다르면 동작하지 않을 수 있으며, 과정은 앱의 '실행 기록'에 남는다.)
+ */
+class MsgService : AccessibilityService() {
+
+    companion object {
+        @Volatile var instance: MsgService? = null
+        const val PKG = "com.samsung.android.messaging"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var running = false
+    private var unlockReceiver: BroadcastReceiver? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                JobGate.tryRun(c)
+            }
+        }
+        unlockReceiver = r
+        val f = IntentFilter(Intent.ACTION_USER_PRESENT)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(r, f)
+        }
+        JobGate.tryRun(this)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        try {
+            unlockReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Exception) {
+        }
+        unlockReceiver = null
+        return super.onUnbind(intent)
+    }
+
+    // ───────── 실행 ─────────
+
+    fun startJob(manual: Boolean) {
+        if (running) {
+            toast("이미 실행 중이에요")
+            return
+        }
+        running = true
+        thread {
+            try {
+                runJob(manual)
+            } catch (e: Exception) {
+                log("오류: ${e.javaClass.simpleName} ${e.message}")
+                toast("정리 중 오류가 났어요. 실행 기록을 확인해 주세요")
+            } finally {
+                running = false
+            }
+        }
+    }
+
+    private fun runJob(manual: Boolean) {
+        val ctx = applicationContext
+        log("──── 정리 시작 (${if (manual) "수동" else "예약"}) ────")
+
+        val targets = Prefs.numbers(ctx).map { Prefs.normalize(it) }.filter { it.length >= 8 }.toSet()
+        if (targets.isEmpty()) {
+            log("등록된 번호가 없어요.")
+            finish(manual, "등록된 번호가 없어요")
+            return
+        }
+        val names = resolveNames()
+        log("대상 번호 ${targets.size}개 / 연락처 이름 ${names.size}개 확인")
+
+        if (!manual) {
+            toast("예약된 메시지 정리를 시작해요. 화면이 자동으로 움직여요")
+            sleep(3000)
+        }
+
+        val launch = packageManager.getLaunchIntentForPackage(PKG)
+        if (launch == null) {
+            log("삼성 메시지 앱($PKG)을 찾지 못했어요.")
+            finish(manual, "삼성 메시지 앱을 찾지 못했어요")
+            return
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        startActivity(launch)
+
+        if (waitFor(10000) { it.packageName?.toString() == PKG } == null) {
+            log("메시지 앱 화면을 열지 못했어요. (화면이 잠겨 있거나 앱 실행이 막혔을 수 있어요)")
+            finish(manual, "메시지 앱을 열지 못했어요")
+            return
+        }
+        sleep(1500)
+
+        // 대화 화면에 들어가 있으면 목록으로 나오기
+        for (i in 0 until 3) {
+            val r = rootInActiveWindow ?: break
+            if (nodes(r).any { it.className?.toString()?.endsWith("EditText") == true }) {
+                log("대화 화면이 열려 있어 뒤로 가기를 눌러요.")
+                back()
+            } else break
+        }
+
+        var moved = 0
+        var failed = false
+        for (round in 1..15) {
+            scrollToTop()
+            when (findAndTrash(targets, names)) {
+                Res.NONE -> break
+                Res.FAIL -> { failed = true; break }
+                Res.DONE -> { moved++; sleep(1200) }
+            }
+        }
+        val summary = "휴지통으로 보낸 대화 ${moved}개" + if (failed) " (중간에 실패, 실행 기록 확인)" else ""
+        log("완료: $summary")
+        finish(manual, summary)
+    }
+
+    private fun finish(manual: Boolean, summary: String) {
+        toast(summary)
+        if (manual) {
+            Prefs.setShowLogFlag(applicationContext, true)
+            main.post {
+                try {
+                    val i = Intent(this, MainActivity::class.java)
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    startActivity(i)
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+        }
+    }
+
+    // ───────── 화면 탐색 ─────────
+
+    private fun findAndTrash(targets: Set<String>, names: Set<String>): Res {
+        var lastSig: String? = null
+        for (page in 0 until 40) {
+            val root = rootInActiveWindow ?: return Res.NONE
+            if (root.packageName?.toString() != PKG) {
+                log("메시지 앱 화면이 아니라서 중단했어요.")
+                return Res.FAIL
+            }
+            val row = findRow(root, targets, names)
+            if (row != null) return trashRow(row)
+
+            val sig = signature(root)
+            if (sig == lastSig) return Res.NONE // 더 이상 내려가지 않음 = 목록 끝
+            lastSig = sig
+            val sc = findScrollable(root) ?: return Res.NONE
+            sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            sleep(700)
+        }
+        return Res.NONE
+    }
+
+    private fun trashRow(row: AccessibilityNodeInfo): Res {
+        log("대상 대화를 찾았어요. 길게 눌러 선택해요.")
+        if (!row.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+            log("길게 누르기에 실패했어요.")
+            return Res.FAIL
+        }
+
+        val bar = waitFor(4000) { findLabel(it, "삭제") != null }
+        if (bar == null) {
+            log("선택 모드에서 '삭제' 버튼을 찾지 못했어요.")
+            back()
+            return Res.FAIL
+        }
+        if (!click(findLabel(bar, "삭제")!!)) {
+            log("'삭제' 버튼 누르기에 실패했어요.")
+            back()
+            return Res.FAIL
+        }
+
+        val dlg = waitFor(4000) { r ->
+            findByViewId(r, "android:id/button1") != null ||
+                    (allText(r).any { it.contains("휴지통") } && findLabel(r, "취소") != null)
+        }
+        if (dlg == null) {
+            log("확인 창이 뜨지 않았어요.")
+            back()
+            return Res.FAIL
+        }
+
+        if (allText(dlg).none { it.contains("휴지통") }) {
+            log("확인 창에 '휴지통' 안내가 없어요. 영구 삭제일 수 있어 안전을 위해 취소했어요.")
+            findLabel(dlg, "취소")?.let { click(it) }
+            sleep(500)
+            back()
+            return Res.FAIL
+        }
+
+        val ok = findConfirm(dlg)
+        if (ok == null || !click(ok)) {
+            log("확인 버튼을 누르지 못했어요.")
+            findLabel(dlg, "취소")?.let { click(it) }
+            sleep(500)
+            back()
+            return Res.FAIL
+        }
+        sleep(1500)
+        log("대화 1개를 휴지통으로 보냈어요.")
+        return Res.DONE
+    }
+
+    private fun scrollToTop() {
+        var last: String? = null
+        for (i in 0 until 30) {
+            val root = rootInActiveWindow ?: return
+            val sig = signature(root)
+            if (sig == last) return
+            last = sig
+            val sc = findScrollable(root) ?: return
+            sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+            sleep(300)
+        }
+    }
+
+    /** 번호(또는 연락처 이름)만으로 이뤄진 글자를 가진 항목의 '길게 누를 수 있는 행'을 찾는다. */
+    private fun findRow(root: AccessibilityNodeInfo, targets: Set<String>, names: Set<String>): AccessibilityNodeInfo? {
+        for (n in nodes(root)) {
+            val t = n.text?.toString()?.trim() ?: continue
+            if (t.isEmpty()) continue
+            val hit = (isNumberLike(t) && Prefs.normalize(t) in targets) || t in names
+            if (!hit) continue
+            var p: AccessibilityNodeInfo? = n
+            var depth = 0
+            while (p != null && depth < 8) {
+                if (p.isLongClickable) return p
+                p = p.parent
+                depth++
+            }
+        }
+        return null
+    }
+
+    private fun isNumberLike(t: String) = t.all { it.isDigit() || it == '+' || it == '-' || it == '(' || it == ')' || it == ' ' }
+
+    private fun resolveNames(): Set<String> {
+        val out = mutableSetOf<String>()
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return out
+        for (num in Prefs.numbers(applicationContext)) {
+            try {
+                val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(num))
+                contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
+                    while (c.moveToNext()) c.getString(0)?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return out
+    }
+
+    // ───────── 도우미 ─────────
+
+    private fun nodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        val q = ArrayDeque<AccessibilityNodeInfo>()
+        q.add(root)
+        while (q.isNotEmpty()) {
+            val n = q.removeFirst()
+            out.add(n)
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+        }
+        return out
+    }
+
+    private fun allText(root: AccessibilityNodeInfo): List<String> =
+        nodes(root).mapNotNull { it.text?.toString() }
+
+    private fun signature(root: AccessibilityNodeInfo): String =
+        allText(root).joinToString("|").hashCode().toString()
+
+    private fun findScrollable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val list = nodes(root).filter { it.isScrollable && it.childCount > 0 }
+        return list.firstOrNull {
+            val c = it.className?.toString() ?: ""
+            c.contains("RecyclerView") || c.contains("ListView")
+        } ?: list.firstOrNull()
+    }
+
+    private fun findLabel(root: AccessibilityNodeInfo, label: String): AccessibilityNodeInfo? =
+        nodes(root).firstOrNull {
+            it.text?.toString()?.trim() == label || it.contentDescription?.toString()?.trim() == label
+        }
+
+    private fun findByViewId(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? =
+        root.findAccessibilityNodeInfosByViewId(id).firstOrNull()
+
+    private fun findConfirm(dlg: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val all = nodes(dlg)
+        all.firstOrNull { n ->
+            val t = n.text?.toString() ?: ""
+            n.isClickable && (t.contains("휴지통") || t.contains("이동"))
+        }?.let { return it }
+        findByViewId(dlg, "android:id/button1")?.let { return it }
+        return all.firstOrNull { n ->
+            val t = n.text?.toString()?.trim()
+            n.isClickable && (t == "삭제" || t == "확인")
+        }
+    }
+
+    private fun click(node: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (n != null && depth < 6) {
+            if (n.isClickable) return n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            n = n.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun back() {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        sleep(600)
+    }
+
+    private fun waitFor(timeoutMs: Long, cond: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            val r = rootInActiveWindow
+            if (r != null && cond(r)) return r
+            sleep(300)
+        }
+        return null
+    }
+
+    private fun sleep(ms: Long) = Thread.sleep(ms)
+
+    private fun log(msg: String) = Prefs.appendLog(applicationContext, msg)
+
+    private fun toast(msg: String) {
+        main.post { Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show() }
+    }
+}
