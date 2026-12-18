@@ -23,7 +23,10 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk msgtrash.apk
+
       - uses: actions/upload-artifact@v4
         with:
           name: msgtrash-apk
-          path: app/build/outputs/apk/debug/msgtrash.apk
+          path: msgtrash.apk
