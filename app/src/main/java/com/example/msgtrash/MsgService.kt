@@ -33,6 +33,7 @@ class MsgService : AccessibilityService() {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var running = false
     private var unlockReceiver: BroadcastReceiver? = null
+    @Volatile private var lastPages = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -89,14 +90,18 @@ class MsgService : AccessibilityService() {
         val ctx = applicationContext
         log("──── 정리 시작 (${if (manual) "수동" else "예약"}) ────")
 
-        val targets = Prefs.numbers(ctx).map { Prefs.normalize(it) }.filter { it.length >= 8 }.toSet()
-        if (targets.isEmpty()) {
-            log("등록된 번호가 없어요.")
-            finish(manual, "등록된 번호가 없어요")
+        val entries = Prefs.numbers(ctx)
+        val targets = entries.filter { !Prefs.isName(it) }.map { Prefs.normalize(it) }.filter { it.length >= 8 }.toSet()
+        val typedNames = entries.filter { Prefs.isName(it) }.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (targets.isEmpty() && typedNames.isEmpty()) {
+            log("등록된 번호나 이름이 없어요.")
+            finish(manual, "등록된 번호나 이름이 없어요")
             return
         }
-        val names = resolveNames()
-        log("대상 번호 ${targets.size}개 / 연락처 이름 ${names.size}개 확인")
+        val contactNames = resolveNames()
+        val names = typedNames + contactNames
+        val contactPerm = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        log("번호 ${targets.size}개, 직접 입력한 이름 ${typedNames.size}개, 연락처에서 찾은 이름 ${contactNames.size}개 (연락처 권한: ${if (contactPerm) "허용" else "없음"})")
 
         if (!manual) {
             toast("예약된 메시지 정리를 시작해요. 화면이 자동으로 움직여요")
@@ -132,8 +137,12 @@ class MsgService : AccessibilityService() {
         var failed = false
         for (round in 1..15) {
             scrollToTop()
+            if (round == 1) rootInActiveWindow?.let { dumpScreen(it) }
             when (findAndTrash(targets, names)) {
-                Res.NONE -> break
+                Res.NONE -> {
+                    log("목록 ${lastPages}화면을 확인했지만 일치하는 대화가 없어요.")
+                    break
+                }
                 Res.FAIL -> { failed = true; break }
                 Res.DONE -> { moved++; sleep(1200) }
             }
@@ -165,6 +174,7 @@ class MsgService : AccessibilityService() {
     private fun findAndTrash(targets: Set<String>, names: Set<String>): Res {
         var lastSig: String? = null
         for (page in 0 until 40) {
+            lastPages = page + 1
             val root = rootInActiveWindow ?: return Res.NONE
             if (root.packageName?.toString() != PKG) {
                 log("메시지 앱 화면이 아니라서 중단했어요.")
@@ -246,13 +256,16 @@ class MsgService : AccessibilityService() {
         }
     }
 
-    /** 번호(또는 연락처 이름)만으로 이뤄진 글자를 가진 항목의 '길게 누를 수 있는 행'을 찾는다. */
+    /** 번호/이름과 정확히 일치하는 제목을 가진 항목의 '길게 누를 수 있는 행'을 찾는다. (글자 또는 설명 첫 부분) */
     private fun findRow(root: AccessibilityNodeInfo, targets: Set<String>, names: Set<String>): AccessibilityNodeInfo? {
         for (n in nodes(root)) {
-            val t = n.text?.toString()?.trim() ?: continue
-            if (t.isEmpty()) continue
-            val hit = (isNumberLike(t) && Prefs.normalize(t) in targets) || t in names
-            if (!hit) continue
+            val cand = ArrayList<String>()
+            n.text?.toString()?.trim()?.let { cand.add(it) }
+            n.contentDescription?.toString()?.let { d ->
+                cand.add(d.trim())
+                cand.add(d.split(',', '\n').first().trim())
+            }
+            if (cand.none { it.isNotEmpty() && titleMatches(it, targets, names) }) continue
             var p: AccessibilityNodeInfo? = n
             var depth = 0
             while (p != null && depth < 8) {
@@ -264,12 +277,35 @@ class MsgService : AccessibilityService() {
         return null
     }
 
+    private fun titleMatches(t: String, targets: Set<String>, names: Set<String>): Boolean =
+        (isNumberLike(t) && Prefs.normalize(t) in targets) || t in names
+
+    private fun mask(s: String): String =
+        s.take(40).map { if (it.isDigit()) '#' else if (it.isLetter()) 'x' else it }.joinToString("")
+
+    /** 화면 구조 점검용 기록 (숫자는 #, 글자는 x 로 가려서 남김) */
+    private fun dumpScreen(root: AccessibilityNodeInfo) {
+        val all = nodes(root)
+        log("화면 점검: 노드 ${all.size}개 / 글자 있는 노드 ${all.count { !it.text.isNullOrEmpty() }}개 / 설명 있는 노드 ${all.count { !it.contentDescription.isNullOrEmpty() }}개 / 스크롤 영역 ${all.count { it.isScrollable }}개")
+        var shown = 0
+        for (n in all) {
+            val t = n.text?.toString() ?: ""
+            val d = n.contentDescription?.toString() ?: ""
+            if (t.isEmpty() && d.isEmpty()) continue
+            val cls = (n.className?.toString() ?: "").substringAfterLast('.')
+            val flags = (if (n.isClickable) "C" else "-") + (if (n.isLongClickable) "L" else "-")
+            log("  $cls $flags 글자[${mask(t)}] 설명[${mask(d)}]")
+            shown++
+            if (shown >= 14) break
+        }
+    }
+
     private fun isNumberLike(t: String) = t.all { it.isDigit() || it == '+' || it == '-' || it == '(' || it == ')' || it == ' ' }
 
     private fun resolveNames(): Set<String> {
         val out = mutableSetOf<String>()
         if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return out
-        for (num in Prefs.numbers(applicationContext)) {
+        for (num in Prefs.numbers(applicationContext).filter { !Prefs.isName(it) }) {
             try {
                 val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(num))
                 contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use { c ->
