@@ -3,6 +3,8 @@ package com.example.msgtrash
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -263,6 +265,11 @@ class MainActivity : Activity() {
             .setMessage(log)
             .setPositiveButton("닫기", null)
             .setNegativeButton("기록 지우기") { _, _ -> Prefs.clearLog(this) }
+            .setNeutralButton("복사") { _, _ ->
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("log", log))
+                toast("기록을 복사했어요")
+            }
             .show()
     }
 
