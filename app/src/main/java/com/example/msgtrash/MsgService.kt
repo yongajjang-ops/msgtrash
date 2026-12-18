@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -137,7 +138,7 @@ class MsgService : AccessibilityService() {
         var failed = false
         for (round in 1..15) {
             scrollToTop()
-            if (round == 1) rootInActiveWindow?.let { dumpScreen(it, targets) }
+            if (round == 1) rootInActiveWindow?.let { dumpScreen(it, targets, 8) }
             when (findAndTrash(targets, names)) {
                 Res.NONE -> {
                     log("목록 ${lastPages}화면을 확인했지만 일치하는 대화가 없어요.")
@@ -212,7 +213,7 @@ class MsgService : AccessibilityService() {
         val bar = waitFor(5000) { findDeleteButton(it) != null }
         if (bar == null) {
             log("선택 모드에서 '삭제' 버튼을 찾지 못했어요. 현재 화면 구조를 기록해요.")
-            for (r in roots()) dumpScreen(r, emptySet(), 45)
+            for (r in roots()) dumpBottom(r)
             back()
             return Res.FAIL
         }
@@ -305,6 +306,39 @@ class MsgService : AccessibilityService() {
             }
         }.joinToString("")
 
+    private val knownLabels = setOf("알림", "삭제", "더보기", "휴지통", "읽음", "고정", "차단", "이동", "취소", "전체", "검색")
+
+    private fun safeShow(t: String): String {
+        val c = clean(t)
+        return if (c in knownLabels) c else mask(t)
+    }
+
+    /** 화면 아래쪽 영역(하단 메뉴 등)의 요소를 기록. 알려진 메뉴 글자 외에는 가려서 남김 */
+    private fun dumpBottom(root: AccessibilityNodeInfo) {
+        val h = resources.displayMetrics.heightPixels
+        val all = nodes(root)
+        val ids = all.mapNotNull { it.viewIdResourceName }
+            .map { it.substringAfter("id/") }
+            .filter { id -> listOf("menu", "bottom", "delete", "action", "toolbar", "trash").any { id.contains(it, true) } }
+            .distinct().take(15)
+        log("창 ${root.packageName} / 노드 ${all.size}개 / 관련 id: ${ids.joinToString(", ").ifEmpty { "(없음)" }}")
+        var shown = 0
+        for (n in all) {
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.top < h * 0.80 || r.height() > h * 0.25) continue
+            val t = n.text?.toString() ?: ""
+            val d = n.contentDescription?.toString() ?: ""
+            val cls = (n.className?.toString() ?: "").substringAfterLast('.')
+            val flags = (if (n.isClickable) "C" else "-") + (if (n.isLongClickable) "L" else "-") + (if (n.isVisibleToUser) "V" else "-")
+            val id = (n.viewIdResourceName ?: "").substringAfter("id/")
+            log("하단 $cls $flags id=$id [${safeShow(t)}] (${safeShow(d)}) y=${r.top}~${r.bottom}")
+            shown++
+            if (shown >= 20) break
+        }
+        log("하단 영역 요소 ${shown}개 (화면 높이 $h)")
+    }
+
     private var dumpLines = 0
     private var dumpMax = 20
 
@@ -395,6 +429,7 @@ class MsgService : AccessibilityService() {
         fun lab(n: AccessibilityNodeInfo): String =
             clean(n.text?.toString() ?: "").ifEmpty { clean(n.contentDescription?.toString() ?: "") }
         all.firstOrNull { lab(it) == "삭제" }?.let { return it }
+        all.firstOrNull { (it.viewIdResourceName ?: "").contains("delete", ignoreCase = true) }?.let { return it }
         all.firstOrNull { lab(it).contains("휴지통") }?.let { return it }
         return all.firstOrNull {
             val l = lab(it)
