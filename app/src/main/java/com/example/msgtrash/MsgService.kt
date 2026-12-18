@@ -137,7 +137,7 @@ class MsgService : AccessibilityService() {
         var failed = false
         for (round in 1..15) {
             scrollToTop()
-            if (round == 1) rootInActiveWindow?.let { dumpScreen(it) }
+            if (round == 1) rootInActiveWindow?.let { dumpScreen(it, targets) }
             when (findAndTrash(targets, names)) {
                 Res.NONE -> {
                     log("목록 ${lastPages}화면을 확인했지만 일치하는 대화가 없어요.")
@@ -184,10 +184,19 @@ class MsgService : AccessibilityService() {
             if (row != null) return trashRow(row)
 
             val sig = signature(root)
-            if (sig == lastSig) return Res.NONE // 더 이상 내려가지 않음 = 목록 끝
+            if (sig == lastSig) {
+                log("화면이 더 바뀌지 않아 목록 끝으로 판단했어요.")
+                return Res.NONE
+            }
             lastSig = sig
-            val sc = findScrollable(root) ?: return Res.NONE
-            sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val sc = findScrollable(root)
+            if (sc == null) {
+                log("스크롤 가능한 목록을 찾지 못했어요.")
+                return Res.NONE
+            }
+            if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                log("아래로 스크롤 동작이 거부됐어요.")
+            }
             sleep(700)
         }
         return Res.NONE
@@ -256,14 +265,18 @@ class MsgService : AccessibilityService() {
         }
     }
 
+    /** 보이지 않는 서식 문자(방향 표시 등)와 특수 공백을 제거 */
+    private fun clean(s: String): String =
+        s.filter { Character.getType(it) != Character.FORMAT.toInt() }.replace('\u00a0', ' ').trim()
+
     /** 번호/이름과 정확히 일치하는 제목을 가진 항목의 '길게 누를 수 있는 행'을 찾는다. (글자 또는 설명 첫 부분) */
     private fun findRow(root: AccessibilityNodeInfo, targets: Set<String>, names: Set<String>): AccessibilityNodeInfo? {
         for (n in nodes(root)) {
             val cand = ArrayList<String>()
-            n.text?.toString()?.trim()?.let { cand.add(it) }
+            n.text?.toString()?.let { cand.add(clean(it)) }
             n.contentDescription?.toString()?.let { d ->
-                cand.add(d.trim())
-                cand.add(d.split(',', '\n').first().trim())
+                cand.add(clean(d))
+                cand.add(clean(d.split(',', '\n').first()))
             }
             if (cand.none { it.isNotEmpty() && titleMatches(it, targets, names) }) continue
             var p: AccessibilityNodeInfo? = n
@@ -281,26 +294,49 @@ class MsgService : AccessibilityService() {
         (isNumberLike(t) && Prefs.normalize(t) in targets) || t in names
 
     private fun mask(s: String): String =
-        s.take(40).map { if (it.isDigit()) '#' else if (it.isLetter()) 'x' else it }.joinToString("")
+        s.take(36).map {
+            when {
+                it.isDigit() -> '#'
+                it.isLetter() -> 'x'
+                Character.getType(it) == Character.FORMAT.toInt() -> '~'
+                it == '\u00a0' -> '_'
+                else -> it
+            }
+        }.joinToString("")
 
-    /** 화면 구조 점검용 기록 (숫자는 #, 글자는 x 로 가려서 남김) */
-    private fun dumpScreen(root: AccessibilityNodeInfo) {
+    private var dumpLines = 0
+
+    /** 화면 구조 점검용 기록 (숫자는 #, 글자는 x, 보이지 않는 서식 문자는 ~ 로 가려서 남김) */
+    private fun dumpScreen(root: AccessibilityNodeInfo, targets: Set<String>) {
         val all = nodes(root)
-        log("화면 점검: 노드 ${all.size}개 / 글자 있는 노드 ${all.count { !it.text.isNullOrEmpty() }}개 / 설명 있는 노드 ${all.count { !it.contentDescription.isNullOrEmpty() }}개 / 스크롤 영역 ${all.count { it.isScrollable }}개")
-        var shown = 0
-        for (n in all) {
-            val t = n.text?.toString() ?: ""
-            val d = n.contentDescription?.toString() ?: ""
-            if (t.isEmpty() && d.isEmpty()) continue
+        log("화면 점검: 노드 ${all.size}개 / 글자 ${all.count { !it.text.isNullOrEmpty() }}개 / 설명 ${all.count { !it.contentDescription.isNullOrEmpty() }}개 / 스크롤 ${all.count { it.isScrollable }}개")
+        val numLike = all.mapNotNull { it.text?.toString() }.map { clean(it) }.filter { isNumberLike(it) }
+        val tails = targets.map { it.takeLast(4) }.toSet()
+        val exact = numLike.count { Prefs.normalize(it) in targets }
+        val tailSame = numLike.count { Prefs.normalize(it).takeLast(4) in tails }
+        log("번호형 글자 ${numLike.size}개 / 대상과 일치 ${exact}개 / 끝 4자리만 같은 항목 ${tailSame}개")
+        dumpLines = 0
+        dumpTree(root, 0)
+    }
+
+    private fun dumpTree(n: AccessibilityNodeInfo, depth: Int) {
+        if (dumpLines >= 30 || depth > 14) return
+        val t = n.text?.toString() ?: ""
+        val d = n.contentDescription?.toString() ?: ""
+        if (t.isNotEmpty() || d.isNotEmpty() || n.isLongClickable) {
             val cls = (n.className?.toString() ?: "").substringAfterLast('.')
             val flags = (if (n.isClickable) "C" else "-") + (if (n.isLongClickable) "L" else "-")
-            log("  $cls $flags 글자[${mask(t)}] 설명[${mask(d)}]")
-            shown++
-            if (shown >= 14) break
+            log("d$depth $cls $flags [${mask(t)}] (${mask(d)})")
+            dumpLines++
+        }
+        for (i in 0 until n.childCount) {
+            val c = n.getChild(i) ?: continue
+            dumpTree(c, depth + 1)
         }
     }
 
-    private fun isNumberLike(t: String) = t.all { it.isDigit() || it == '+' || it == '-' || it == '(' || it == ')' || it == ' ' }
+    /** 글자가 없고 숫자가 8개 이상이면 번호로 본다 (하이픈, 공백, 보이지 않는 문자 등 서식은 무시) */
+    private fun isNumberLike(t: String) = t.none { it.isLetter() } && t.count { it.isDigit() } >= 8
 
     private fun resolveNames(): Set<String> {
         val out = mutableSetOf<String>()
