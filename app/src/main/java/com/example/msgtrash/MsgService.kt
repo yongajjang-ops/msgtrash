@@ -209,13 +209,14 @@ class MsgService : AccessibilityService() {
             return Res.FAIL
         }
 
-        val bar = waitFor(4000) { findLabel(it, "삭제") != null }
+        val bar = waitFor(5000) { findDeleteButton(it) != null }
         if (bar == null) {
-            log("선택 모드에서 '삭제' 버튼을 찾지 못했어요.")
+            log("선택 모드에서 '삭제' 버튼을 찾지 못했어요. 현재 화면 구조를 기록해요.")
+            for (r in roots()) dumpScreen(r, emptySet(), 45)
             back()
             return Res.FAIL
         }
-        if (!click(findLabel(bar, "삭제")!!)) {
+        if (!click(findDeleteButton(bar)!!)) {
             log("'삭제' 버튼 누르기에 실패했어요.")
             back()
             return Res.FAIL
@@ -305,9 +306,10 @@ class MsgService : AccessibilityService() {
         }.joinToString("")
 
     private var dumpLines = 0
+    private var dumpMax = 20
 
     /** 화면 구조 점검용 기록 (숫자는 #, 글자는 x, 보이지 않는 서식 문자는 ~ 로 가려서 남김) */
-    private fun dumpScreen(root: AccessibilityNodeInfo, targets: Set<String>) {
+    private fun dumpScreen(root: AccessibilityNodeInfo, targets: Set<String>, max: Int = 20) {
         val all = nodes(root)
         log("화면 점검: 노드 ${all.size}개 / 글자 ${all.count { !it.text.isNullOrEmpty() }}개 / 설명 ${all.count { !it.contentDescription.isNullOrEmpty() }}개 / 스크롤 ${all.count { it.isScrollable }}개")
         val numLike = all.mapNotNull { it.text?.toString() }.map { clean(it) }.filter { isNumberLike(it) }
@@ -316,11 +318,12 @@ class MsgService : AccessibilityService() {
         val tailSame = numLike.count { Prefs.normalize(it).takeLast(4) in tails }
         log("번호형 글자 ${numLike.size}개 / 대상과 일치 ${exact}개 / 끝 4자리만 같은 항목 ${tailSame}개")
         dumpLines = 0
+        dumpMax = max
         dumpTree(root, 0)
     }
 
     private fun dumpTree(n: AccessibilityNodeInfo, depth: Int) {
-        if (dumpLines >= 30 || depth > 14) return
+        if (dumpLines >= dumpMax || depth > 40) return
         val t = n.text?.toString() ?: ""
         val d = n.contentDescription?.toString() ?: ""
         if (t.isNotEmpty() || d.isNotEmpty() || n.isLongClickable) {
@@ -383,8 +386,21 @@ class MsgService : AccessibilityService() {
 
     private fun findLabel(root: AccessibilityNodeInfo, label: String): AccessibilityNodeInfo? =
         nodes(root).firstOrNull {
-            it.text?.toString()?.trim() == label || it.contentDescription?.toString()?.trim() == label
+            clean(it.text?.toString() ?: "") == label || clean(it.contentDescription?.toString() ?: "") == label
         }
+
+    /** 선택 모드의 '삭제' 버튼: 정확히 '삭제' → '휴지통' 포함 → '삭제' 포함(짧은 글자) 순으로 찾는다 */
+    private fun findDeleteButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val all = nodes(root)
+        fun lab(n: AccessibilityNodeInfo): String =
+            clean(n.text?.toString() ?: "").ifEmpty { clean(n.contentDescription?.toString() ?: "") }
+        all.firstOrNull { lab(it) == "삭제" }?.let { return it }
+        all.firstOrNull { lab(it).contains("휴지통") }?.let { return it }
+        return all.firstOrNull {
+            val l = lab(it)
+            l.contains("삭제") && !l.contains("모두") && l.length <= 12
+        }
+    }
 
     private fun findByViewId(root: AccessibilityNodeInfo, id: String): AccessibilityNodeInfo? =
         root.findAccessibilityNodeInfosByViewId(id).firstOrNull()
@@ -418,11 +434,24 @@ class MsgService : AccessibilityService() {
         sleep(600)
     }
 
+    /** 현재 활성 창 + 화면에 떠 있는 모든 창(팝업, 하단 시트 등)의 루트 */
+    private fun roots(): List<AccessibilityNodeInfo> {
+        val out = ArrayList<AccessibilityNodeInfo>()
+        rootInActiveWindow?.let { out.add(it) }
+        try {
+            for (w in windows) {
+                w.root?.let { r -> if (out.none { it == r }) out.add(r) }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
     private fun waitFor(timeoutMs: Long, cond: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
-            val r = rootInActiveWindow
-            if (r != null && cond(r)) return r
+            val r = roots().firstOrNull { cond(it) }
+            if (r != null) return r
             sleep(300)
         }
         return null
