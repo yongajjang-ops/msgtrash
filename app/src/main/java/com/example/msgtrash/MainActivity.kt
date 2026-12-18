@@ -38,7 +38,7 @@ class MainActivity : Activity() {
 
         // ── 번호 추가 ──
         val input = EditText(this).apply {
-            hint = "휴지통으로 보낼 전화번호 (예: 010-1234-5678)"
+            hint = "전화번호 또는 메시지 목록에 보이는 이름"
             inputType = InputType.TYPE_CLASS_PHONE
         }
         val add = Button(this).apply { text = "번호 추가" }
@@ -105,8 +105,8 @@ class MainActivity : Activity() {
 
         add.setOnClickListener {
             val n = input.text.toString().trim()
-            if (Prefs.normalize(n).length < 8) {
-                toast("번호를 확인해 주세요"); return@setOnClickListener
+            if (n.isEmpty() || (!Prefs.isName(n) && Prefs.normalize(n).length < 8)) {
+                toast("번호(8자리 이상) 또는 이름을 입력해 주세요"); return@setOnClickListener
             }
             val s = Prefs.numbers(this)
             s.add(n)
@@ -238,7 +238,9 @@ class MainActivity : Activity() {
         status.text = if (on)
             "켜짐 · 매일 %02d:%02d (폰이 잠겨 있으면 잠금 해제 때 실행)".format(Prefs.hour(this), Prefs.minute(this))
         else "꺼짐"
-        a11yStatus.text = if (isServiceEnabled()) "접근성 서비스: 켜짐" else "접근성 서비스: 꺼짐 (켜야 동작해요)"
+        val svc = if (isServiceEnabled()) "접근성 서비스: 켜짐" else "접근성 서비스: 꺼짐 (켜야 동작해요)"
+        val cp = if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) "허용" else "없음"
+        a11yStatus.text = "$svc · 연락처 권한: $cp"
     }
 
     private fun isServiceEnabled(): Boolean {
