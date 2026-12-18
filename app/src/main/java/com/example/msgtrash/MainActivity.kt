@@ -86,6 +86,7 @@ class MainActivity : Activity() {
         }
         val a11yBtn = Button(this).apply { text = "접근성 설정" }
         val logBtn = Button(this).apply { text = "실행 기록" }
+        val inspectBtn = Button(this).apply { text = "화면 점검 (20초 뒤)" }
         val toolRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(a11yBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -175,6 +176,15 @@ class MainActivity : Activity() {
 
         a11yBtn.setOnClickListener { openAccessibilitySettings() }
         logBtn.setOnClickListener { showLog() }
+        inspectBtn.setOnClickListener {
+            if (MsgService.instance == null) {
+                toast("접근성 서비스를 먼저 켜 주세요")
+                openAccessibilitySettings()
+                return@setOnClickListener
+            }
+            toast("20초 안에 삼성 메시지 앱으로 가서 대화 하나를 손가락으로 길게 눌러 선택해 주세요")
+            MsgService.instance?.inspectLater(20000)
+        }
 
         root.addView(input)
         root.addView(add)
@@ -187,6 +197,7 @@ class MainActivity : Activity() {
             topMargin = dp(8); bottomMargin = dp(8)
         })
         root.addView(toolRow)
+        root.addView(inspectBtn)
         root.addView(countView)
         root.addView(showBtn)
         root.addView(hint)
