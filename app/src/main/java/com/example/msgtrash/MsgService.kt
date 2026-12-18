@@ -2,11 +2,13 @@ package com.example.msgtrash
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -16,6 +18,8 @@ import android.provider.ContactsContract
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 private enum class Res { NONE, DONE, FAIL }
@@ -204,23 +208,47 @@ class MsgService : AccessibilityService() {
     }
 
     private fun trashRow(row: AccessibilityNodeInfo): Res {
-        log("대상 대화를 찾았어요. 길게 눌러 선택해요.")
-        if (!row.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
-            log("길게 누르기에 실패했어요.")
-            return Res.FAIL
+        log("대상 대화를 찾았어요. 손가락으로 누르듯 길게 눌러 선택해요.")
+        if (!touchLongPress(row)) {
+            log("터치 길게 누르기를 하지 못해 기본 방식으로 시도해요.")
+            if (!row.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
+                log("길게 누르기에 실패했어요.")
+                return Res.FAIL
+            }
         }
+        sleep(1000)
 
-        val bar = waitFor(5000) { findDeleteButton(it) != null }
-        if (bar == null) {
-            log("선택 모드에서 '삭제' 버튼을 찾지 못했어요. 현재 화면 구조를 기록해요.")
+        // 선택 모드 확인: '1개 선택됨'이어야만 진행 (다른 대화가 같이 선택되면 중단)
+        val sel = waitFor(4000) { r -> nodes(r).any { clean(it.text?.toString() ?: "").contains("선택됨") } }
+        if (sel == null) {
+            log("선택 모드(○개 선택됨)로 들어가지 못했어요.")
             for (r in roots()) dumpBottom(r)
             back()
             return Res.FAIL
         }
-        if (!click(findDeleteButton(bar)!!)) {
-            log("'삭제' 버튼 누르기에 실패했어요.")
+        val selText = nodes(sel).map { clean(it.text?.toString() ?: "") }.firstOrNull { it.contains("선택됨") } ?: ""
+        if (!Regex("^1\\s*개").containsMatchIn(selText)) {
+            log("선택된 항목이 1개가 아니에요. 안전을 위해 중단했어요.")
             back()
             return Res.FAIL
+        }
+
+        // 삭제 버튼: 화면 정보에서 먼저 찾고, 없으면 하단 메뉴 가운데 위치를 눌러 본다
+        val bar = waitFor(3000) { findDeleteButton(it) != null }
+        if (bar != null) {
+            if (!click(findDeleteButton(bar)!!)) {
+                log("'삭제' 버튼 누르기에 실패했어요.")
+                back()
+                return Res.FAIL
+            }
+        } else {
+            log("화면 정보에 '삭제' 버튼이 없어요. 하단 메뉴 위치를 계산해서 눌러 볼게요.")
+            if (!tapBottomMiddle()) {
+                log("하단 메뉴가 나타나지 않았어요.")
+                for (r in roots()) dumpBottom(r)
+                back()
+                return Res.FAIL
+            }
         }
 
         val dlg = waitFor(4000) { r ->
@@ -229,6 +257,7 @@ class MsgService : AccessibilityService() {
         }
         if (dlg == null) {
             log("확인 창이 뜨지 않았어요.")
+            for (r in roots()) dumpBottom(r)
             back()
             return Res.FAIL
         }
@@ -313,30 +342,134 @@ class MsgService : AccessibilityService() {
         return if (c in knownLabels) c else mask(t)
     }
 
-    /** 화면 아래쪽 영역(하단 메뉴 등)의 요소를 기록. 알려진 메뉴 글자 외에는 가려서 남김 */
+    private fun isRowId(id: String) =
+        id.contains("card_view_list_item") || id.contains("list_divider") ||
+                id.contains("list_avatar") || id.contains("list_content")
+
+    /** 화면 아래쪽 영역(하단 메뉴 등)과 id 목록을 기록. 목록 행은 제외하고, 알려진 메뉴 글자 외에는 가려서 남김 */
     private fun dumpBottom(root: AccessibilityNodeInfo) {
+        if (root.packageName?.toString() == "com.android.systemui") {
+            log("창 com.android.systemui (생략)")
+            return
+        }
         val h = resources.displayMetrics.heightPixels
         val all = nodes(root)
         val ids = all.mapNotNull { it.viewIdResourceName }
             .map { it.substringAfter("id/") }
-            .filter { id -> listOf("menu", "bottom", "delete", "action", "toolbar", "trash").any { id.contains(it, true) } }
-            .distinct().take(15)
-        log("창 ${root.packageName} / 노드 ${all.size}개 / 관련 id: ${ids.joinToString(", ").ifEmpty { "(없음)" }}")
+            .filter { !isRowId(it) }
+            .distinct().take(45)
+        log("창 ${root.packageName} / 노드 ${all.size}개 / id: ${ids.joinToString(", ").ifEmpty { "(없음)" }}")
         var shown = 0
         for (n in all) {
+            val id = (n.viewIdResourceName ?: "").substringAfter("id/")
+            if (isRowId(id)) continue
             val r = Rect()
             n.getBoundsInScreen(r)
-            if (r.top < h * 0.80 || r.height() > h * 0.25) continue
+            if (r.top < h * 0.75 || r.height() > h * 0.30) continue
             val t = n.text?.toString() ?: ""
             val d = n.contentDescription?.toString() ?: ""
             val cls = (n.className?.toString() ?: "").substringAfterLast('.')
             val flags = (if (n.isClickable) "C" else "-") + (if (n.isLongClickable) "L" else "-") + (if (n.isVisibleToUser) "V" else "-")
-            val id = (n.viewIdResourceName ?: "").substringAfter("id/")
             log("하단 $cls $flags id=$id [${safeShow(t)}] (${safeShow(d)}) y=${r.top}~${r.bottom}")
             shown++
-            if (shown >= 20) break
+            if (shown >= 30) break
         }
         log("하단 영역 요소 ${shown}개 (화면 높이 $h)")
+    }
+
+    // ───────── 터치 / 화면 점검 ─────────
+
+    /** 화면의 한 지점을 실제 손가락처럼 누른다 (durationMs 동안) */
+    private fun gesture(x: Float, y: Float, durationMs: Long): Boolean {
+        val path = Path()
+        path.moveTo(x, y)
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+            .build()
+        val latch = CountDownLatch(1)
+        var done = false
+        val cb = object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                done = true
+                latch.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                latch.countDown()
+            }
+        }
+        if (!dispatchGesture(g, cb, main)) return false
+        latch.await(durationMs + 3000, TimeUnit.MILLISECONDS)
+        return done
+    }
+
+    /** 대화 행의 가운데(아바타를 피해 오른쪽)를 손가락으로 길게 누른다 */
+    private fun touchLongPress(row: AccessibilityNodeInfo): Boolean {
+        try {
+            row.refresh()
+            row.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            sleep(700)
+            row.refresh()
+        } catch (_: Exception) {
+        }
+        val r = Rect()
+        row.getBoundsInScreen(r)
+        if (r.width() <= 0 || r.height() <= 0) return false
+        val x = r.left + r.width() * 0.6f
+        val y = r.top + r.height() / 2f
+        log("길게 누를 위치: ($x, $y)")
+        return gesture(x, y, 900)
+    }
+
+    private fun navTop(): Int {
+        for (root in roots()) {
+            for (n in nodes(root)) {
+                if ((n.viewIdResourceName ?: "").endsWith("navigation_bar_frame")) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.top > 0) return r.top
+                }
+            }
+        }
+        return (resources.displayMetrics.heightPixels * 0.94f).toInt()
+    }
+
+    /** 하단 메뉴가 떠 있으면(목록 아래쪽이 줄어든 경우) 가운데 항목(삭제)을 눌러 본다. 눌렀으면 true */
+    private fun tapBottomMiddle(): Boolean {
+        val navTop = navTop()
+        var listBottom = 0
+        for (root in roots()) {
+            if (root.packageName?.toString() != PKG) continue
+            for (n in nodes(root)) {
+                val id = n.viewIdResourceName ?: ""
+                if (!id.endsWith("card_view_list_item") || !n.isVisibleToUser) continue
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.height() > 0 && r.bottom > listBottom) listBottom = r.bottom
+            }
+        }
+        val barH = navTop - listBottom
+        log("목록 아래 끝 $listBottom / 내비게이션 바 위 $navTop / 하단 메뉴 높이 추정 $barH")
+        if (listBottom <= 0 || barH < 100) return false
+        val x = resources.displayMetrics.widthPixels / 2f
+        val y = (listBottom + navTop) / 2f
+        log("하단 메뉴 가운데를 눌러요: ($x, $y)")
+        return gesture(x, y, 80)
+    }
+
+    /** 사용자가 직접 메시지 앱에서 대화를 선택해 둔 상태를 점검하기 위한 도구 */
+    fun inspectLater(delayMs: Long) {
+        thread {
+            try {
+                log("──── 화면 점검 예약 (${delayMs / 1000}초 뒤) ────")
+                sleep(delayMs)
+                log("──── 화면 점검 실행 ────")
+                for (r in roots()) dumpBottom(r)
+                toast("화면 점검이 끝났어요. 앱의 실행 기록을 확인하세요")
+            } catch (e: Exception) {
+                log("점검 오류: ${e.javaClass.simpleName} ${e.message}")
+            }
+        }
     }
 
     private var dumpLines = 0
