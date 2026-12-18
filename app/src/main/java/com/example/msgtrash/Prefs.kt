@@ -48,6 +48,9 @@ object Prefs {
         sp(c).edit().putString("log", s).apply()
     }
 
+    /** 글자(한글/영문)가 들어 있으면 번호가 아니라 '대화 이름'으로 취급 */
+    fun isName(raw: String) = raw.any { it.isLetter() }
+
     /** 010-1234-5678, +82 10-1234-5678, 821012345678 -> 01012345678 */
     fun normalize(raw: String): String {
         var d = raw.filter { it.isDigit() }
